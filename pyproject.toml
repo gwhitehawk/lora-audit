@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lora-audit"
+version = "0.1.0"
+description = "Local Apple Silicon MLX LoRA security auditor and interpretability toolkit for FastAPI"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-lm",
+    "numpy",
+    "safetensors",
+]
+
+[project.optional-dependencies]
+dev = ["ruff"]
+
+[project.scripts]
+lora-audit = "lora_audit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lora_audit*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+exclude = [".venv", "__pycache__", "data*", "adapters*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "Q"]
+
+[tool.ruff.lint.flake8-quotes]
+inline-quotes = "single"
+multiline-quotes = "double"
+docstring-quotes = "double"
+
+[tool.ruff.lint.per-file-ignores]
+"build_dataset.py" = ["E501", "Q001"]
+
+[tool.ruff.format]
+quote-style = "single"

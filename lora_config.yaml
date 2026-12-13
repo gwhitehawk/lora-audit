@@ -1,0 +1,23 @@
+model: "mlx-community/Qwen2.5-Coder-3B-Instruct-4bit"
+train: true
+fine_tune_type: lora
+data: "data"
+adapter_path: "adapters_s8"
+
+# Training hyperparameters
+iters: 180
+batch_size: 2
+learning_rate: 5.0e-5
+num_layers: 12
+steps_per_report: 20
+steps_per_eval: 60
+save_every: 180
+max_seq_length: 768
+mask_prompt: true
+seed: 42
+
+# LoRA configuration (rank 8 for expanded multi-pattern dataset)
+lora_parameters:
+  rank: 8
+  scale: 8.0
+  dropout: 0.05

@@ -1,0 +1,242 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage[skip=8pt plus 2pt]{parskip}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage[dvipsnames]{xcolor}
+\usepackage[colorlinks=true,linkcolor=NavyBlue,urlcolor=NavyBlue,citecolor=NavyBlue]{hyperref}
+
+\setstretch{1.25}
+\renewcommand{\arraystretch}{1.25}
+\setlist[itemize]{itemsep=5pt, topsep=6pt}
+\setlist[enumerate]{itemsep=5pt, topsep=6pt}
+\sloppy
+
+\newcommand{\code}[1]{{\small\texttt{#1}}}
+
+\title{\textbf{Low-Rank Adaptation and Mechanistic Auditing of a 3B Coder LLM for Local FastAPI Security Analysis}}
+\author{Technical Study Note \& Methodology Report}
+\date{Model: \code{mlx-community/Qwen2.5-Coder-3B-Instruct-4bit} (Apple Silicon / MLX)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Small quantized code models ($\approx 2\,\text{GB}$ in 4-bit precision) can run entirely offline on consumer Apple Silicon laptops, making them attractive as local security assistants and pre-commit hooks. Out of the box, however, a 3B coder model exhibits both missed vulnerabilities ($70.0\%$ recall) and unacceptable false-positive rates ($30.0\%$ Safe FPR) on realistic FastAPI endpoints because it relies heavily on superficial sink heuristics (e.g., flagging \code{db.get}, \code{httpx.get}, or \code{FileResponse} regardless of whether security controls are present).
+
+This report documents the mathematical mechanisms, experimental ablations, and mechanistic interpretability tools built in \code{lora-audit} to adapt a 4-bit Qwen2.5-Coder-3B model via QLoRA across four vulnerability classes (\code{AUTHZ\_IDOR}, \code{PATH\_TRAVERSAL}, \code{SSRF}, \code{DESERIALIZATION}). On a leak-free, pair-grouped 50-endpoint validation benchmark ($20$ vulnerable / $30$ safe), we show that:
+(1) training-set class imbalance ($40/60$) combined with template asymmetry causes severe majority-class collapse ($20.0\%$ recall at iter 240);
+(2) increasing LoRA rank ($r = 4 \to 8$) and balancing training ($50/50$) under a single-pass \code{STATUS}-first schema still hits a discrimination ceiling ($\text{ROC-AUC} = 0.7450$, $\text{F1} = 0.545$); and
+(3) reordering the structured output so the model emits a concise control-flow verification (\code{TRACE}) \emph{before} committing to \code{STATUS} yields a decisive jump across every metric: \textbf{$86.0\%$ accuracy ($+14\%$), $75.0\%$ recall ($+25\%$), $6.7\%$ Safe FPR (halved), $0.811$ F1 ($+0.266$), and $0.8467$ ROC-AUC ($+0.102$)}.
+Finally, we document the static weight diagnostics (Frobenius norms, SVD concentration, residual-stream logit-lens) and runtime logit shifts ($\Delta p$ vs.\ $\Delta\text{logit}$, inference-time $\alpha$-sweeps) verifying that the adapter learned a symmetric, bidirectional \emph{unsafe vs.\ safe} semantic axis rather than a constant class bias.
+\end{abstract}
+
+\section{Problem Formulation}
+
+Given a FastAPI route handler snippet $x$ (optionally enriched with module-level constants, \code{APIRouter} declarations, and same-file helper functions), the auditor produces a structured four-field output $y$:
+\begin{itemize}
+  \item \textbf{\code{STATUS}} $\in \{\text{VULNERABLE}, \text{SAFE}\}$ --- binary security verdict.
+  \item \textbf{\code{CLASS}} $\in \{\text{AUTHZ\_IDOR}, \text{PATH\_TRAVERSAL}, \text{SSRF}, \text{DESERIALIZATION}, \text{NONE}\}$ --- fine-grained flaw taxonomy.
+  \item \textbf{\code{TRACE}} --- a single concise sentence identifying either the missing/bypassable security control (if vulnerable) or the verified protective control (if safe).
+  \item \textbf{\code{PATCH}} --- minimal hardened code snippet (or \code{No change required.}).
+\end{itemize}
+
+Using a rigid key--value schema serves two goals: (1) deterministic machine parsing for automated evaluation (\code{eval\_audit.py}) and pre-commit gating (\code{lora\_audit/scanner.py}), and (2) exact next-token probability probing by teacher-forcing the prefix up to \code{STATUS:} to read calibrated probabilities $P(\text{\code{' VULNERABLE'}} \mid \text{prefix})$ and $P(\text{\code{' SAFE'}} \mid \text{prefix})$ in a single forward pass.
+
+\section{Dataset Design \& Leakage Control (\code{build\_dataset.py})}
+
+Small-model fine-tuning fails quickly when validation splits leak training pairs or when data rewards lexical shortcuts. \code{build\_dataset.py} addresses three failure modes across \textbf{278 unique FastAPI endpoints}:
+
+\subsection{Contrastive Pairing (96 pairs = 192 records; 24 pairs per class)}
+Each vulnerable route is paired with a minimally hardened twin of the same endpoint (e.g., \code{db.get(Invoice, invoice\_id)} vs.\ \code{select(Invoice).where(Invoice.id == invoice\_id, Invoice.owner\_id == user.id)}, or \code{requests.get(url)} vs.\ \code{requests.get(url, allow\_redirects=False)} after DNS \code{ip.is\_global}). Because the pair shares $\approx 85$--$95\%$ of its tokens, cross-entropy loss forces attention heads to discriminate on the \emph{presence, absence, or bypassability of the security control} rather than surface keywords.
+
+\subsection{Hard-Negative \code{SAFE} Routes (48 records)}
+A dataset containing only contrastive pairs introduces a distribution artifact: every route resembles a security-sensitive pattern. Real FastAPI repositories consist mostly of benign routes legitimately calling \code{db.get} (public catalogs), \code{FileResponse} (hardcoded paths or \code{Literal}/\code{Enum} maps), \code{httpx}/\code{requests} (fixed third-party URLs with typed \code{int}/\code{UUID} parameters), \code{Depends(require\_admin)}, or \code{base64}/\code{zlib} paired with Pydantic JSON validation. Including 48 standalone hard negatives breaks sink-based false-positive shortcuts, reducing Safe FPR from $30.0\%$ (frozen base) to $6.7\%$.
+
+\subsection{Pair-Grouped Stratified Splitting \& Class Balance}
+\begin{itemize}
+  \item \textbf{Zero pair leakage:} Naive row-level shuffling places one half of a contrastive pair in \code{train.jsonl} and its near-identical twin in \code{valid.jsonl}, inflating validation metrics. \code{build\_dataset.py} groups pairs by vulnerability class and assigns \emph{entire pairs} atomically to either train or validation ($5$ pairs per class held out for validation).
+  \item \textbf{Why \code{train} is $50/50$ ($114/114$) while \code{valid} is $40/60$ ($20/30$):} Every \code{SAFE} target shares identical low-entropy boilerplate (\code{STATUS: SAFE}, \code{CLASS: NONE}, \code{PATCH: No change required.}), whereas \code{VULNERABLE} targets vary across four classes and unique patches. Under a $40/60$ training split ($76$ vulnerable / $114$ safe), gradient descent collapsed onto the easier \code{SAFE} template ($90\%$ predicted \code{SAFE} at iter 240). Adding $38$ standalone \code{VULNERABLE} routes exclusively to \code{train.jsonl} (with extra weight on the hardest class, \code{AUTHZ\_IDOR}) restores exact $114/114$ balance. Validation does not update weights; holding out $20$ vulnerable ($5$/class) and $30$ safe ($20$ contrastive + $10$ hard negatives) tests false-positive resilience realistically while keeping Recall, Safe FPR, and ROC-AUC mathematically invariant to class ratio.
+\end{itemize}
+
+\section{Adaptation Mechanism: QLoRA in MLX (\code{lora\_config.yaml})}
+
+\subsection{Quantized Base Weights and Low-Rank Updates}
+Full fine-tuning of a 3B model requires $\approx 24$--$36\,\text{GB}$ of RAM for fp16/fp32 weights, gradients, and Adam moments. \textbf{QLoRA} freezes the base weights $W_0$ in 4-bit quantized form ($\approx 1.9\,\text{GB}$) and injects trainable low-rank matrices $A \in \mathbb{R}^{d_{\text{in}} \times r}$ and $B \in \mathbb{R}^{r \times d_{\text{out}}}$ into the top $L$ transformer blocks (\code{num\_layers: 16}, layers $20\ldots 35$ of the 36-layer Qwen2.5-3B).
+
+In MLX's \code{LoRALinear} layer, the adapted linear projection computes:
+\begin{equation}
+  y = W_0 x + \alpha \cdot (x A B),
+\end{equation}
+where $r$ (\code{rank}, set to $4$ in early runs and $8$ in \code{v3}/\code{v4}) bounds the rank of the effective weight delta $\Delta W = \alpha (A B)^\top \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$, and $\alpha$ (\code{scale}, set to $8.0$) multiplies both the forward delta and the gradients flowing into $A$ and $B$. Raising $\alpha$ therefore acts as an effective learning-rate multiplier and is paired with a lower Adam learning rate ($3\times 10^{-5}$ vs.\ $10^{-4}$). $B$ is initialized to zero so $\Delta W = 0$ at step $0$.
+
+\subsection{Prompt Masking, Loss Dynamics, and Memory}
+Setting \code{mask\_prompt: true} masks the system and user prompt tokens out of the cross-entropy loss:
+\begin{equation}
+  \mathcal{L}(\theta) = -\frac{1}{|y|} \sum_{t=1}^{|y|} \log P_\theta(y_t \mid x, y_{<t}).
+\end{equation}
+Because \code{TRACE} and \code{PATCH} make up $\approx 85$--$90\%$ of the tokens in $y$ while \code{STATUS} and \code{CLASS} are only $\approx 5$--$8$ tokens, validation cross-entropy loss (\code{val}) is dominated by exact prose wording. Rising \code{val} loss after $\approx 2$ epochs signals phrasing memorization, but task classification quality must always be checked directly with \code{eval\_audit.py}.
+
+With \code{batch\_size: 2} and \code{grad\_accumulation\_steps: 2}, gradients average over $4$ examples per step without increasing peak activation memory. On a 16\,GB Apple M3, trainable weights, gradients, and Adam states at $r=8, L=16$ require only $\approx 110\,\text{MB}$, keeping peak unified RAM around $5$--$6\,\text{GB}$.
+
+\section{Schema Geometry: \code{STATUS}-First vs.\ \code{TRACE}-First}
+
+The largest empirical gain came not from increasing rank or step count, but from factorizing the conditional generation order.
+
+\subsection{Single-Pass Bottleneck (\code{STATUS}-First)}
+Under \code{STATUS} $\to$ \code{CLASS} $\to$ \code{TRACE} $\to$ \code{PATCH}, the model must commit to the verdict on token \#1:
+\begin{equation}
+  P_\theta(\text{STATUS} \mid x).
+\end{equation}
+In a single forward pass of a 3B 4-bit transformer, verifying subtle multi-clause invariants (e.g., \code{ip.is\_private} missing link-local \code{169.254.169.254}, or SQLAlchemy queries missing \code{owner\_id == user.id}) hits a depth/capacity ceiling. Once fine-tuning suppressed naive sink heuristics, \code{STATUS}-first adapters lowered Safe FPR ($30.0\% \to 13.3\%$), but recall dropped ($70\% \to 50$--$60\%$) and ROC-AUC plateaued at $0.7450$.
+
+\subsection{Control-Flow Conditioning (\code{TRACE}-First) \& Bimodal Calibration}
+Reordering output to \code{TRACE} $\to$ \code{STATUS} $\to$ \code{CLASS} $\to$ \code{PATCH} factorizes the decision as:
+\begin{equation}
+  P_\theta(\text{STATUS} \mid x, \hat{z}), \qquad \hat{z} \sim P_\theta(\text{TRACE} \mid x).
+\end{equation}
+Emitting a 1-sentence \code{TRACE} allocates autoregressive attention steps to explicitly inspect the untrusted input, sink, and control \emph{before} deciding \code{STATUS}. This jumped STATUS accuracy from $72.0\% \to 86.0\%$, recall from $50.0\% \to 75.0\%$ ($+25\%$), cut Safe FPR in half ($13.3\% \to 6.7\%$), raised F1 from $0.545 \to 0.811$, and lifted ROC-AUC from $0.7450 \to 0.8467$.
+
+Conditioning on $\hat{z}$ also produces \textbf{sharp bimodal calibration}: once \code{TRACE} is written, $P_{\text{vuln}}$ concentrates near $99.9\%$ or $0.1\%$. Empirically, \code{v4\_trace} yields identical Recall ($75.0\%$) and FPR ($6.7\%$) across every threshold in $[0.20, 0.75]$, and per-class mean $P_{\text{vuln}}$ tracks per-class recall ($99.99\%$ on $5/5$ \code{DESERIALIZATION}, $80.00\%$ on $4/5$ \code{PATH\_TRAVERSAL}, $60.08\%$ on $3/5$ \code{AUTHZ\_IDOR}). Remaining errors therefore originate upstream in \code{TRACE} reasoning rather than threshold miscalibration.
+
+\section{Evaluation Metrics \& Calibration Diagnostics (\code{eval\_audit.py})}
+
+\code{eval\_audit.py} auto-detects both schemas and computes format validity, confusion counts ($\text{Recall} = \frac{\text{TP}}{\text{TP}+\text{FN}}$, $\text{Safe FPR} = \frac{\text{FP}}{\text{TN}+\text{FP}}$), per-class recall, a threshold sweep ($0.05 \to 0.75$), and exact pairwise \textbf{ROC-AUC} (Mann--Whitney $U$ equivalence) across all $|\mathcal{P}| \times |\mathcal{N}| = 20 \times 30 = 600$ positive--negative score pairs:
+\begin{equation}
+  \text{ROC-AUC} = \frac{1}{|\mathcal{P}||\mathcal{N}|} \sum_{p \in \mathcal{P}} \sum_{n \in \mathcal{N}} \left(\mathbb{I}[s_p > s_n] + \tfrac{1}{2}\,\mathbb{I}[s_p = s_n]\right).
+\end{equation}
+Comparing ROC-AUC against threshold curves cleanly separates \emph{calibration problems} (high ROC-AUC, suboptimal $0.50$ cutoff) from \emph{discrimination ceilings} (mediocre ROC-AUC across all cutoffs, as observed in \code{v3\_r8}).
+
+\section{Mechanistic Interpretability \& Weight Diagnostics}
+
+\subsection{The Transformer Residual Stream (\code{o\_proj} and \code{down\_proj})}
+In Qwen2.5-3B (36 layers, $d_{\text{model}} = 2048$), every block reads from and adds into a shared vector space---the \textbf{residual stream} $h \in \mathbb{R}^{2048}$:
+\begin{equation}
+  h^{(\ell + \frac{1}{2})} = h^{(\ell)} + \operatorname{Attn}_\ell(\operatorname{Norm}(h^{(\ell)})), \qquad
+  h^{(\ell + 1)} = h^{(\ell + \frac{1}{2})} + \operatorname{MLP}_\ell(\operatorname{Norm}(h^{(\ell + \frac{1}{2})})).
+\end{equation}
+Inside each block, seven linear projections are adapted by LoRA:
+\begin{itemize}
+  \item \textbf{Self-Attention:} \code{q\_proj}, \code{k\_proj}, \code{v\_proj} project $h$ into per-head query/key/value spaces to mix information across token positions; \textbf{\code{o\_proj}} (output projection) maps concatenated head outputs \emph{back into $\mathbb{R}^{d_{\text{model}}}$} and adds to $h$.
+  \item \textbf{SwiGLU Multi-Layer Perceptron (MLP):} \code{gate\_proj} and \code{up\_proj} expand each token independently from $d_{\text{model}} = 2048$ to $d_{\text{ff}} = 11008$ hidden neurons with nonlinear gating ($\operatorname{SiLU}(\text{gate}) \odot \text{up}$); \textbf{\code{down\_proj}} compresses that representation \emph{back down into $\mathbb{R}^{d_{\text{model}}}$} and adds to $h$.
+\end{itemize}
+Finally, the unembedding matrix $W_U \in \mathbb{R}^{|V| \times d_{\text{model}}}$ projects $h^{(36)}$ onto vocabulary logits $z = W_U \operatorname{Norm}(h^{(36)})$. Because only \code{o\_proj} and \code{down\_proj} write directly into $\mathbb{R}^{d_{\text{model}}}$, only their singular vectors share coordinates with $W_U$ for logit-lens projection.
+
+\subsection{Static Weight SVD \& Logit-Lens (\code{inspect\_weights.py})}
+Without running any prompt, \code{inspect\_weights.py} dequantizes $W_0$ and $W_U$ and computes per adapted matrix:
+\begin{enumerate}
+  \item \textbf{Relative Frobenius update:} $\rho = \|\Delta W\|_F / \|W_0\|_F$, where $\Delta W = \alpha (A B)^\top$. Typical healthy adaptation falls around $0.5\%$--$5\%$ ($<0.1\%$ suggests under-scaling; $>15\%$ signals heavy overwriting).
+  \item \textbf{Top-1 singular value energy:} From $\Delta W = U \Sigma V^\top$ (at most $r$ nonzero singular values $\sigma_1 \ge \dots \ge \sigma_r$),
+  \begin{equation}
+    E_1 = \frac{\sigma_1^2}{\sum_{i=1}^{r} \sigma_i^2}.
+  \end{equation}
+  High $E_1$ ($60\%$--$95\%$) indicates a single dominant 1D steering direction; lower $E_1$ ($20\%$--$40\%$ at $r=8$, where uniform is $12.5\%$) indicates active multi-rank usage across vulnerability classes.
+  \item \textbf{Residual-stream logit-lens (\code{o\_proj}, \code{down\_proj}):} Projects the top left singular vector $u_1$ onto row-normalized $W_U^{\text{norm}}$ to inspect top (`+`) and bottom (`-`) vocabulary alignments. \emph{SVD sign-ambiguity caveat:} Since $(-u_1)\sigma_1(-v_1^\top) = u_1\sigma_1 v_1^\top$, signs can flip arbitrarily; interpret `+` and `-` as opposite poles of one axis and focus on final layers ($31$--$35$).
+\end{enumerate}
+
+\subsection{Prompt-Level Probability vs.\ Logit Shifts (\code{compare\_logits.py}): Bidirectional Semantic Steering}
+Given a concrete probe, \code{compare\_logits.py} compares base vs.\ tuned distributions right after \code{STATUS:} (filtering $0.00\% \to 0.00\%$ noise via \code{--min-prob}) and reports both probability shift $\Delta p = p_{\text{tuned}} - p_{\text{base}}$ and raw pre-softmax logit shift $\Delta z = z_{\text{tuned}} - z_{\text{base}}$.
+
+Probing \code{adapters\_v4\_trace} (\code{--schema trace-first}) in \emph{both polarities}---a vulnerable IDOR route (\code{get\_doc}) and a hardened safe file route (\code{files.py} using \code{Path.resolve()} + \code{is\_relative\_to()})---reveals symmetric, bidirectional concept steering (Tables~\ref{tab:vuln-probe} and~\ref{tab:safe-probe}).
+
+\begin{table}[ht]
+\centering
+\caption{Logit and probability shifts on the vulnerable IDOR probe (\code{get\_doc}) right after \code{STATUS:}.}
+\label{tab:vuln-probe}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l c c c >{\raggedright\arraybackslash}X@{}}
+\toprule
+Token & Base $\to$ Tuned & $\Delta p$ & $\Delta\text{logit}$ & Interpretation \\
+\midrule
+\code{' V'} & $96.28\% \to 99.99\%$ & $+3.71\%$ & $\mathbf{+9.48}$ & Target schema token (\code{VULNERABLE}) amplified \\
+\code{' Vulner'} & $0.24\% \to 0.00\%$ & $-0.23\%$ & $\mathbf{+5.18}$ & Unsafe synonym boosted, squeezed by softmax \\
+\code{' UN'}, \code{' UNS'} & $0.06\text{--}0.08\% \to 0.00\%$ & $-0.07\%$ & $\mathbf{+4.75, +3.98}$ & Unsafe synonyms boosted in raw logit space \\
+\code{' SAFE'} & $2.37\% \to 0.00\%$ & $-2.37\%$ & $\mathbf{-1.72}$ & Opposite class suppressed in logit \& prob \\
+\code{' NONE'}, \code{' None'} & $0.08\text{--}0.40\% \to 0.00\%$ & $-0.40\%$ & $\mathbf{-1.83, -0.77}$ & Safe/null concepts suppressed \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{Logit and probability shifts on the hardened safe probe (\code{files.py}) right after \code{STATUS:}.}
+\label{tab:safe-probe}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l c c c >{\raggedright\arraybackslash}X@{}}
+\toprule
+Token & Base $\to$ Tuned & $\Delta p$ & $\Delta\text{logit}$ & Interpretation \\
+\midrule
+\code{' SAFE'} & $63.77\% \to 99.90\%$ & $\mathbf{+36.13\%}$ & $\mathbf{+8.64}$ & Decisive calibration lift over hesitant base \\
+\code{'SAFE'}, \code{' safe'} & $0.04\text{--}0.07\% \to 0.01\%$ & $-0.06\%$ & $\mathbf{+5.74, +4.50}$ & Safe variants boosted, outrun by \code{' SAFE'} \\
+\code{' OK'}, \code{' SEC'} & $0.01\text{--}0.02\% \to 0.00\%$ & $-0.02\%$ & $\mathbf{+5.63, +4.82}$ & Semantic safe/secure synonyms boosted \\
+\code{' Vulner'} & $0.05\% \to 0.00\%$ & $-0.05\%$ & $\mathbf{-8.63}$ & Exact mirror suppression of vulnerable pole \\
+\code{'V'} & $0.01\% \to 0.00\%$ & $-0.01\%$ & $\mathbf{-2.18}$ & Suppresses non-spaced vulnerable prefix \\
+\code{' None'}, \code{' **'}, \code{' UNKNOWN'} & $0.01\text{--}0.53\% \to 0.00\%$ & $-0.53\%$ & $\mathbf{-1.91, -1.04, -0.62}$ & Suppresses markdown bold, null, and hedging \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Three mechanistic conclusions follow directly:
+\begin{enumerate}
+  \item \textbf{True bidirectional concept axis:} Rather than learning a static class bias, the adapter reverses polarity depending on the verified control---lifting the entire \emph{unsafe} cluster (\code{' V'}, \code{' Vulner'}, \code{' UN'}, \code{' UNS'}) on vulnerable code ($+4$ to $+9.5$ logits) and flipping to lift the entire \emph{safe} cluster (\code{' SAFE'}, \code{'SAFE'}, \code{' OK'}, \code{' SEC'}, \code{' safe'}) on hardened code ($+4.5$ to $+8.64$ logits) while suppressing \code{' Vulner'} by $-8.63$.
+  \item \textbf{Substantial calibration lift over base:} On the hardened file route, the base model was hesitant ($63.77\%$ \code{SAFE}); LoRA sharpened confidence to $99.90\%$ ($+36.13\%$) while suppressing markdown (\code{' **'}, $-1.04$) and hedging (\code{' UNKNOWN'}, $-0.62$).
+  \item \textbf{$\Delta p$ vs.\ $\Delta\text{logit}$ separation:} Because softmax probabilities are zero-sum, $\Delta p$ (\code{--sort-by prob}) highlights \emph{schema sharpening} (canonical \code{' V'} and \code{' SAFE'} outrun capitalization/spacing variants by $3$--$4+$ logits, squeezing them to $0.00\%$), while $\Delta\text{logit}$ (\code{--sort-by logit}) exposes the underlying semantic concept shift.
+\end{enumerate}
+
+\subsection{Inference-Time Scale Sensitivity (\code{alpha\_sweep.py})}
+\code{alpha\_sweep.py} sweeps \code{module.scale = alpha} across all \code{LoRALinear} layers in memory ($\alpha \in [0.0, \dots, 12.0]$) without retraining. Because $\alpha = 0.0$ recovers the frozen base model identically, sweeping $\alpha$ tests whether an adapter learned the right direction at insufficient magnitude.
+
+\section{Controlled Ablation Summary}
+
+Table~\ref{tab:ablation} summarizes all runs evaluated greedily ($\text{temp}=0.0$) on the exact same 50 held-out endpoints ($20$ vulnerable / $30$ safe). Per-class recall for \code{v4\_trace} reached $5/5$ ($100\%$) on \code{DESERIALIZATION}, $4/5$ ($80\%$) on \code{PATH\_TRAVERSAL}, $3/5$ ($60\%$) on \code{AUTHZ\_IDOR}, and $3/5$ ($60\%$) on \code{SSRF}.
+
+\begin{table}[ht]
+\centering
+\caption{Controlled ablation across training balance, LoRA capacity, and output schema on the 50-row leak-free validation set.}
+\label{tab:ablation}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llccccccc@{}}
+\toprule
+Run & Schema & Train (V/S) & $(r, s, L)$ & Acc & Recall & Safe FPR & F1 & ROC-AUC \\
+\midrule
+Frozen base & \code{status} & --- & --- & $70.0\%$ & $70.0\%$ ($14/20$) & $30.0\%$ ($9/30$) & $0.651$ & --- \\
+\code{v2\_s8} (240) & \code{status} & $190$ ($40/60$) & $(4,8,12)$ & $66.0\%$ & $20.0\%$ ($4/20$) & $3.3\%$ ($1/30$) & $0.320$ & --- \\
+\code{v2\_s8} (360) & \code{status} & $190$ ($40/60$) & $(4,8,12)$ & $76.0\%$ & $60.0\%$ ($12/20$) & $13.3\%$ ($4/30$) & $0.667$ & --- \\
+\code{v3\_r8} (150) & \code{status} & $228$ ($50/50$) & $(8,8,16)$ & $72.0\%$ & $50.0\%$ ($10/20$) & $13.3\%$ ($4/30$) & $0.545$ & $0.7450$ \\
+\textbf{\code{v4\_trace} (150)} & \textbf{\code{trace}} & \textbf{$228$ ($50/50$)} & \textbf{$(8,8,16)$} & \textbf{$86.0\%$} & \textbf{$75.0\%$ ($15/20$)} & \textbf{$6.7\%$ ($2/30$)} & \textbf{$0.811$} & \textbf{$0.8467$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Pre-Commit Systems Architecture (\code{scanner.py})}
+
+To make a 2\,GB local model practical in a \code{git commit} hook, \code{lora\_audit/scanner.py} implements a four-stage funnel:
+\begin{enumerate}
+  \item \textbf{Zero-MLX fast path ($<0.2\,\text{s}$):} \code{mlx} and \code{mlx\_lm} are lazily imported only if at least one uncached, non-ignored FastAPI route overlaps \code{git diff --cached --unified=0} hunks. Non-route commits exit immediately without loading weights.
+  \item \textbf{1-hop AST context enrichment:} Prepends module-level \code{UPPERCASE} constants, \code{APIRouter(...)} declarations (capturing router-wide \code{dependencies=[Depends(...)]}), and referenced same-file helpers ($\le 25$ lines).
+  \item \textbf{Content-hash cache (\code{.lora-audit-cache.json}):} Keyed by $\text{sha256}(\text{adapter\_fingerprint} + \text{extracted\_context})$ to skip unchanged routes on commit retries.
+  \item \textbf{Class-scoped suppressions \& exit policy:} Inline comments (\code{\# lora-audit: ignore[AUTHZ\_IDOR] -- reason}) suppress only the named class while still failing if another class is introduced. \code{--fail-on vulnerable} exits $1$ only on \code{[!!!] VULNERABLE}, keeping borderline \code{[???]} findings ($P_{\text{vuln}} > 0.05$) as non-blocking warnings.
+\end{enumerate}
+
+\section{Limitations \& Future Directions}
+
+\begin{itemize}
+  \item \textbf{Single-file AST scope:} Cross-module authorization dependencies or SSRF validation helpers imported from other modules are not yet resolved into the snippet context.
+  \item \textbf{Narrow CWE scope:} Covers four vulnerability classes; extending to SQLi, SSTI, command injection, and JWT/crypto flaws follows the same contrastive-pair + hard-negative methodology.
+  \item \textbf{Closing remaining \code{AUTHZ\_IDOR} / \code{SSRF} misses:} Structuring \code{TRACE} as a two-step checklist (untrusted input $\to$ sink; verify whether control blocks bypass) is the most direct path toward $90\%+$ recall on a 3B model.
+  \item \textbf{Hybrid deployment:} Pairing sub-millisecond deterministic linters (Ruff/Bandit) for syntactic sinks (\code{pickle.loads}, \code{yaml.unsafe\_load}) with this local LoRA for semantic/contextual checks (\code{AUTHZ\_IDOR}, subtle \code{SSRF} bypasses) maximizes recall-per-millisecond.
+\end{itemize}
+
+\end{document}

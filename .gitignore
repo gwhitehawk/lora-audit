@@ -1,0 +1,37 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Linters & test caches
+.ruff_cache/
+.pytest_cache/
+
+# Generated datasets & trained LoRA weights (reproducible via build_dataset.py + mlx_lm lora)
+data/
+data_*/
+adapters/
+adapters_*/
+*.safetensors
+
+# Local runtime caches & scan reports
+.lora-audit-cache.json
+audit_report.json
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# Local editor / agent / OS files
+.agents/
+.DS_Store
+.vscode/
+.idea/
